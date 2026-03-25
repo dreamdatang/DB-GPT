@@ -33,6 +33,12 @@ class PlanInput(BaseModel):
         ...,
         description="The rely task number(serial_number), e.g. 1,2,3, empty if no rely",
     )
+    optional: str = Field(
+        "",
+        description="If this step is NOT strictly required by the user's explicit goal "
+        "but could add value, briefly explain why it could be skipped. "
+        "Empty string means this step is required.",
+    )
 
 
 class PlanAction(Action[List[PlanInput]]):
@@ -74,15 +80,47 @@ class PlanAction(Action[List[PlanInput]]):
             )
         fail_reason = ""
 
+        # ------------------------------------------------------------------
+        # CLARIFY / REJECT: Planner 判断信息不足或超出能力边界时，
+        # 输出 agent='CLARIFY' 或 'REJECT' 的单步计划。
+        # 此时不写入 plans_memory，直接返回给用户。
+        # ------------------------------------------------------------------
+        _SPECIAL_AGENTS = {"CLARIFY", "REJECT"}
+        if param and param[0].agent.upper() in _SPECIAL_AGENTS:
+            action_type = param[0].agent.upper()
+            message = param[0].content
+            if action_type == "CLARIFY":
+                view = f"🤔 需要进一步确认：\n\n{message}"
+            else:
+                view = f"⚠️ 该请求超出能力范围：\n\n{message}"
+            logger.info(
+                f"[PlanAction] {action_type} — not saving to plans_memory. "
+                f"Message: {message[:100]}"
+            )
+            return ActionOutput(
+                is_exe_success=True,
+                content=ai_message,
+                view=view,
+                ask_user=True,
+            )
+
         try:
             response_success = True
             plan_objects = []
+            has_optional = False
             try:
                 for item in param:
+                    # Prefix optional step content with [可选] tag
+                    task_content = item.content
+                    optional_reason = getattr(item, "optional", "") or ""
+                    if optional_reason:
+                        task_content = f"[可选: {optional_reason}]{item.content}"
+                        has_optional = True
+
                     plan = GptsPlan(
                         conv_id=context.conv_id,
                         sub_task_num=item.serial_number,
-                        sub_task_content=item.content,
+                        sub_task_content=task_content,
                     )
                     plan.resource_name = ""
                     plan.max_retry_times = context.max_retry_round
@@ -110,6 +148,7 @@ class PlanAction(Action[List[PlanInput]]):
                 plan_content = []
                 mk_plans = []
                 for item in param:
+                    optional_reason = getattr(item, "optional", "") or ""
                     plan_content.append(
                         {
                             "name": item.content,
@@ -120,15 +159,29 @@ class PlanAction(Action[List[PlanInput]]):
                             "markdown": "",
                         }
                     )
-                    mk_plans.append(
-                        f"- {item.serial_number}.{item.content}[{item.agent}]"
-                    )
+                    if optional_reason:
+                        mk_plans.append(
+                            f"- {item.serial_number}.{item.content}"
+                            f"[{item.agent}] ⚠️ 可选: {optional_reason}"
+                        )
+                    else:
+                        mk_plans.append(
+                            f"- {item.serial_number}.{item.content}" f"[{item.agent}]"
+                        )
 
                 view = "\n".join(mk_plans)
+                if has_optional:
+                    view += (
+                        "\n\n📋 以上计划包含可选步骤（⚠️ 标记），"
+                        "请确认是否需要执行。\n"
+                        "回复「确认」执行全部步骤，"
+                        "或回复「去掉步骤X」跳过对应步骤。"
+                    )
                 return ActionOutput(
                     is_exe_success=True,
                     content=ai_message,
                     view=view,
+                    ask_user=has_optional,
                 )
             else:
                 raise ValueError(fail_reason)

@@ -1,11 +1,10 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from abc import ABC
 from typing import Any, Dict, List, Optional, Type
-
-from fastapi import APIRouter
 
 from dbgpt._private.config import Config
 from dbgpt.agent import (
@@ -42,6 +41,7 @@ from dbgpt_serve.conversation.serve import Serve as ConversationServe
 from dbgpt_serve.core import blocking_func_to_async
 from dbgpt_serve.prompt.api.endpoints import get_service
 from dbgpt_serve.prompt.service import service as PromptService
+from fastapi import APIRouter
 
 from ...rag.retriever.knowledge_space import KnowledgeSpaceRetriever
 from ..db import GptsMessagesDao
@@ -221,6 +221,22 @@ class MultiAgents(BaseComponent, ABC):
 
                 if not gpt_app:
                     raise ValueError(f"Not found app {gpts_name}!")
+
+            elif (
+                last_gpts_conversation.state == Status.COMPLETE.value
+                and _is_confirmation_message(user_query)
+            ):
+                # Loop Guard: 上一轮会话已 complete，用户发了确认类短消息
+                # （如"没问题""方案确认"），不应创建新计划，否则会死循环。
+                logger.info(
+                    f"[Loop Guard] Detected confirmation message '{user_query}' "
+                    f"after completed conversation "
+                    f"{last_gpts_conversation.conv_id}, skipping new plan."
+                )
+                done_msg = "上一轮任务已全部完成，无需再次确认。如有新需求请直接描述。"
+                yield None, _format_vis_msg(done_msg), conv_id
+                yield None, _format_vis_msg("[DONE]"), conv_id
+                return
 
         historical_dialogues: List[GptsMessage] = []
         if not is_retry_chat:
@@ -709,7 +725,7 @@ class MultiAgents(BaseComponent, ABC):
             if not app_link_start:
                 self.gpts_conversations.update(conv_uid, gpts_status)
         except Exception as e:
-            logger.error(f"chat abnormal termination！{str(e)}", e)
+            logger.exception(f"chat abnormal termination！{str(e)}")
             self.gpts_conversations.update(conv_uid, Status.FAILED.value)
         finally:
             if not app_link_start:
@@ -792,6 +808,19 @@ class MultiAgents(BaseComponent, ABC):
                         else:
                             continue
         return context
+
+
+_CONFIRMATION_RE = re.compile(
+    r"^(确认|没问题|方案没问题|好的|可以|OK|ok|通过|同意|方案确认|没有问题|确定|好|"
+    r"是的|行|嗯|对|继续|下一步|proceed|yes|sure|lgtm|approve[d]?)$",
+    re.IGNORECASE,
+)
+
+
+def _is_confirmation_message(msg: str) -> bool:
+    """Detect short confirmation messages that should not trigger a new plan."""
+    cleaned = msg.strip()
+    return len(cleaned) <= 20 and bool(_CONFIRMATION_RE.match(cleaned))
 
 
 def _format_vis_msg(msg: str):

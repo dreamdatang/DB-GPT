@@ -895,6 +895,8 @@ class GptsAppDao(BaseDao):
                     chat_scene = ChatScene.ChatAgent.value()
                 elif isinstance(gpts_app.team_context, NativeTeamContext):
                     chat_scene = gpts_app.team_context.chat_scene
+                else:
+                    chat_scene = None
                 recommend_questions.append(
                     RecommendQuestionEntity(
                         app_code=app_entity.app_code,

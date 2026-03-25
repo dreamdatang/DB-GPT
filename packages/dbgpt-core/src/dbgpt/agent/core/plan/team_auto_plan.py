@@ -1,6 +1,7 @@
 """Auto plan chat manager agent."""
 
 import logging
+import re
 from typing import Dict, List, Optional, Tuple
 
 from dbgpt.core.interface.message import ModelMessageRoleType
@@ -151,6 +152,57 @@ class AutoPlanChatManager(ManagerAgent):
             logger.exception(f"auto select speaker failed!{str(e)}")
             raise ValueError("Unable to select next speaker!")
 
+    @staticmethod
+    def _strip_optional_prefix(content: str) -> str:
+        """Strip [可选: ...] prefix from plan content."""
+        if content and content.startswith("[可选"):
+            return re.sub(r"^\[可选:[^\]]*\]", "", content)
+        return content
+
+    def _process_optional_steps(
+        self,
+        user_reply: str,
+        todo_plans: List[GptsPlan],
+        optional_todos: List[GptsPlan],
+    ) -> None:
+        """Process user's decision on optional plan steps.
+
+        Parse the user's reply to determine which optional steps to skip.
+        Supported patterns:
+          - "去掉步骤X" / "跳过步骤X" / "不需要步骤X" → skip step X
+          - "确认" / "好的" / "可以" / "继续" → keep all steps
+          - Anything else → keep all steps (default)
+        """
+        reply = user_reply.strip()
+
+        # Check for explicit removal patterns
+        skip_nums: set = set()
+        removal_patterns = re.findall(
+            r"(?:去掉|跳过|不需要|删除|移除)\s*(?:步骤|step)?\s*(\d+)",
+            reply,
+        )
+        for num_str in removal_patterns:
+            skip_nums.add(int(num_str))
+
+        if skip_nums:
+            conv_id = self.not_null_agent_context.conv_id
+            for plan in optional_todos:
+                if plan.sub_task_num in skip_nums:
+                    logger.info(
+                        f"[HitL] User skipped optional step "
+                        f"{plan.sub_task_num}: {plan.sub_task_content}"
+                    )
+                    self.memory.plans_memory.update_task(
+                        conv_id,
+                        plan.sub_task_num,
+                        Status.COMPLETE.value,
+                        0,
+                        plan.sub_task_agent,
+                        "",
+                        "用户选择跳过此可选步骤",
+                    )
+                    plan.state = Status.COMPLETE.value
+
     async def act(
         self,
         message: AgentMessage,
@@ -206,12 +258,54 @@ class AutoPlanChatManager(ManagerAgent):
                 await planner.send(
                     message=plan_message, recipient=self, request_reply=False
                 )
+
+                # Plan confirmation: if PlanAction flagged ask_user (has
+                # optional steps), pause and let the user review the plan
+                # before execution begins.
+                plan_report = plan_message.action_report
+                if plan_report and plan_report.ask_user:
+                    logger.info(
+                        "[HitL] Plan has optional steps, pausing for "
+                        "user confirmation."
+                    )
+                    return ActionOutput(
+                        is_exe_success=True,
+                        content=plan_report.content,
+                        view=plan_report.view,
+                        ask_user=True,
+                    )
             else:
+                # Handle optional step removal on resume: if user replied
+                # after a plan-confirmation pause, process their decision.
                 todo_plans = [
                     plan
                     for plan in plans
                     if plan.state in [Status.TODO.value, Status.RETRYING.value]
                 ]
+                completed_plans = [
+                    p for p in plans if p.state == Status.COMPLETE.value
+                ]
+                optional_todos = [
+                    p for p in todo_plans
+                    if p.sub_task_content
+                    and p.sub_task_content.startswith("[可选")
+                ]
+                # If ALL plans are still TODO and there are optional ones,
+                # this is a resume after plan confirmation.
+                if (
+                    optional_todos
+                    and not completed_plans
+                    and message.content
+                ):
+                    self._process_optional_steps(
+                        message.content, todo_plans, optional_todos
+                    )
+                    # Re-fetch TODO plans after removal
+                    todo_plans = [
+                        p for p in todo_plans
+                        if p.state in [Status.TODO.value, Status.RETRYING.value]
+                    ]
+
                 if not todo_plans or len(todo_plans) <= 0:
                     # The plan has been fully executed and a success message is sent
                     # to the user.
@@ -223,9 +317,14 @@ class AutoPlanChatManager(ManagerAgent):
                 else:
                     try:
                         now_plan: GptsPlan = todo_plans[0]
+                        # Strip [可选: ...] prefix so agents get clean
+                        # task content after user confirmed the plan.
+                        clean_content = self._strip_optional_prefix(
+                            now_plan.sub_task_content or ""
+                        )
                         current_goal_message = AgentMessage(
-                            content=now_plan.sub_task_content,
-                            current_goal=now_plan.sub_task_content,
+                            content=clean_content,
+                            current_goal=clean_content,
                             context={
                                 "plan_task": now_plan.sub_task_content,
                                 "plan_task_num": now_plan.sub_task_num,
@@ -272,11 +371,13 @@ class AutoPlanChatManager(ManagerAgent):
                         plan_result = ""
                         final_message = reply_message["content"]
                         if is_success:
+                            ask_user = False
                             if reply_message:
                                 action_report = agent_reply_message.action_report
                                 if action_report:
                                     plan_result = action_report.content
                                     final_message = action_report.view
+                                    ask_user = bool(action_report.ask_user)
 
                             # The current planned Agent generation verification is
                             # successful
@@ -286,6 +387,22 @@ class AutoPlanChatManager(ManagerAgent):
                                 now_plan.sub_task_num,
                                 plan_result,
                             )
+
+                            # Human-in-the-Loop: if the sub-agent requested
+                            # user confirmation, pause the plan and return
+                            # immediately so the Web controller can set the
+                            # conversation to WAITING status.
+                            if ask_user:
+                                logger.info(
+                                    f"[HitL] Sub-agent {speaker.name} requested "
+                                    f"user confirmation, pausing plan execution."
+                                )
+                                return ActionOutput(
+                                    is_exe_success=True,
+                                    content=plan_result,
+                                    view=final_message,
+                                    ask_user=True,
+                                )
                         else:
                             plan_result = reply_message["content"]
                             self.memory.plans_memory.update_task(

@@ -1,0 +1,33 @@
+[system]
+language = "zh"
+api_keys = []
+encrypt_key = "astro_poc_key"
+
+# Server Configurations
+[service.web]
+host = "0.0.0.0"
+port = 5670
+
+[service.web.database]
+type = "sqlite"
+path = "pilot/meta_data/dbgpt.db"
+
+[service.model.worker]
+host = "127.0.0.1"
+
+[rag.storage]
+[rag.storage.vector]
+type = "chroma"
+persist_path = "pilot/data"
+
+# Model Configurations — DeepSeek API（成本低）
+[models]
+[[models.llms]]
+name = "deepseek-chat"
+provider = "proxy/deepseek"
+api_key = "sk-9b814213315347d8add50ff47388bab0"
+
+[[models.embeddings]]
+name = "BAAI/bge-large-zh-v1.5"
+provider = "hf"
+path = "models/bge-large-zh-v1.5"
