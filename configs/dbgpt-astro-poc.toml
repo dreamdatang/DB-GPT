@@ -25,7 +25,7 @@ persist_path = "pilot/data"
 [[models.llms]]
 name = "deepseek-chat"
 provider = "proxy/deepseek"
-api_key = "sk-9b814213315347d8add50ff47388bab0"
+api_key = "${DEEPSEEK_API_KEY}"  # Set via environment variable
 
 [[models.embeddings]]
 name = "BAAI/bge-large-zh-v1.5"
